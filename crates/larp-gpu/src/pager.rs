@@ -487,14 +487,20 @@ struct State {
 
 /// Up to this many arena pages given back stay committed instead of being
 /// decommitted (`VirtualFree`) and re-committed on the next allocation.
-/// Default 256 MB; set `LARP_ARENA_KEEP=0` to disable.
+/// Defaults to 128 MB on <=16 GiB RAM systems and 256 MB on larger systems;
+/// set `LARP_ARENA_KEEP=0` to disable.
 fn keep_pages() -> u32 {
     static PAGES: OnceLock<u32> = OnceLock::new();
     *PAGES.get_or_init(|| {
+        let default_mb = if crate::pipeline::make::total_ram_gib().is_some_and(|gb| gb <= 16) {
+            128
+        } else {
+            256
+        };
         let mb: u64 = std::env::var("LARP_ARENA_KEEP")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256);
+            .unwrap_or(default_mb);
         let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
         if pages > 0 {
             tracing::info!(

@@ -281,6 +281,12 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
     if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
+/// Whether DLSS frame generation is requested at startup (`frame_generation > 0`
+/// and `frame_generator` is auto `0` or DLSS `1`, not FSR `2` or XeSS `3`).
+pub(crate) fn asked_dlss_at_startup() -> bool {
+    ASKED.load(Relaxed) > 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {

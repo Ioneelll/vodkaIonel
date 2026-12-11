@@ -245,10 +245,13 @@ fn give(wanted: u8) {
     }
     let on = wanted != Mode::Off as u8;
     if crate::streamline::active() {
-        // Through Streamline, whose markers DLSS-G needs whatever the mode:
-        // they are given with the mode off too.
+        // Through Streamline: `wanted_now()` already upgrades `Mode::Off` to
+        // `Mode::On` whenever DLSS-G is wanted, so `Mode::Off` here means both
+        // Reflex and DLSS-G are off (`ACTIVE = false`).
         let given = crate::streamline::reflex_mode(u32::from(wanted));
-        if given {
+        if !on {
+            tracing::info!("Reflex: off (through Streamline); no sleep and no markers");
+        } else if given {
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
                 "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
@@ -256,7 +259,7 @@ fn give(wanted: u8) {
         } else {
             tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
         }
-        ACTIVE.store(given, Relaxed);
+        ACTIVE.store(on && given, Relaxed);
         GIVEN.store(wanted, Relaxed);
         return;
     }
@@ -436,6 +439,9 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    if wanted_now() == Mode::Off as u8 {
+        return;
+    }
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
     {

@@ -363,11 +363,32 @@ pub fn status() -> Option<String> {
     }
 }
 
+/// Whether Streamline should be initialized at startup: honored via
+/// `LARP_STREAMLINE`, else enabled only when DLSS frame generation is
+/// requested at startup so runs with frame generation off use the native DXGI
+/// swap chain without Streamline proxy pacing bursts.
+fn want_streamline() -> bool {
+    match std::env::var("LARP_STREAMLINE").ok().as_deref().map(str::trim) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        _ => crate::dlssfg::asked_dlss_at_startup(),
+    }
+}
+
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
-    load_mfg_unlocker();
     load_dlss_int8();
+    if !want_streamline() {
+        let _ = API.get_or_init(|| {
+            Err("bypassed at startup (DLSS frame generation off; set LARP_STREAMLINE=1 to enable)".to_owned())
+        });
+        tracing::info!(
+            "Streamline: bypassed at startup (DLSS frame generation off; native DXGI swap chain, set LARP_STREAMLINE=1 to enable)"
+        );
+        return;
+    }
+    load_mfg_unlocker();
     let found = API.get_or_init(|| load(device));
     match found {
         Ok(_) => tracing::info!(

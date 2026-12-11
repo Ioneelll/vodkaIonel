@@ -660,12 +660,12 @@ fn title_priority_max() -> Option<i32> {
                 return Some(v.clamp(-2, 15));
             }
         }
-        let logical = frame_cores();
+        let logical = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
         if logical <= 12 {
             tracing::info!(
                 max_priority = 1,
                 logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T frame-core CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
             );
             Some(1)
         } else {

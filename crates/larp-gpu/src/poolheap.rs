@@ -398,11 +398,22 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         Vec::new()
     };
+    let strict_textures = alias_overlap_strict();
     let allow = |i: usize, j: usize| -> u64 {
         if !limit_overlap {
             return u64::MAX;
         }
-        allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
+        let strict_texture = strict_textures
+            && (ones[i].desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                || ones[j].desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+        allowed_overlap(
+            common[i][j],
+            ones[i].bytes,
+            ones[i].size,
+            ones[j].bytes,
+            ones[j].size,
+            strict_texture,
+        )
     };
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
@@ -587,9 +598,32 @@ fn alias_overlap_limit() -> bool {
     })
 }
 
+fn alias_overlap_strict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_OVERLAP_STRICT")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: strict full-alias overlap for textures (LARP_ALIAS_OVERLAP_STRICT)");
+        on
+    })
+}
+
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
 /// console bytes, scaled to the smaller of each member's host size fraction.
-fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+/// When `strict_texture` is true, partial texture aliasing is forbidden (`0` allowed
+/// unless both resources cover each other's shared console bytes) because D3D12 placed
+/// block-linear textures and compression metadata cannot safely alias partial slices.
+fn allowed_overlap(
+    common: u64,
+    bytes_a: u64,
+    size_a: u64,
+    bytes_b: u64,
+    size_b: u64,
+    strict_texture: bool,
+) -> u64 {
+    if strict_texture && (common < bytes_a || common < bytes_b) {
+        return 0;
+    }
     let scaled = |bytes: u64, size: u64| {
         (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64
     };
@@ -602,11 +636,17 @@ mod overlap_tests {
 
     #[test]
     fn allowed_overlap_scales_common_console_bytes_to_host_size() {
-        // 1 MiB shared out of a 4 MiB (host 4 MiB) and 2 MiB (host 3 MiB) member -> min(1 MiB, 1.5 MiB) = 1 MiB.
-        assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20), 1 << 20);
+        // Non-strict (buffer-only) mode scales common bytes fractionally.
+        assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20, false), 1 << 20);
         // Zero common bytes allows zero host overlap even if pages touch.
-        assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
+        assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20, false), 0);
         // Full overlap caps at the smaller member's host size.
-        assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+        assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20, false), 2 << 20);
+
+        // Strict texture mode forbids both partial overlap and one-sided containment.
+        assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20, true), 0);
+        assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20, true), 0);
+        // Mutual full alias still permits overlap up to the smaller host size.
+        assert_eq!(allowed_overlap(2 << 20, 2 << 20, 2 << 20, 2 << 20, 3 << 20, true), 2 << 20);
     }
 }

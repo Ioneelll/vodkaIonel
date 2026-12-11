@@ -676,22 +676,15 @@ fn threads() -> usize {
         return n.min(MOST_THREADS);
     }
     let cpus = crate::host::frame_cores();
-    // On <=12T (e.g. 6P+4E where title/frame threads share 6 P-cores / 12T),
-    // keep translator threads at 4 (with 6 recording threads = 10 total) so
-    // they fit cleanly inside P-cores without thrashing the submit/relay
-    // thread. On >12T P-core CPUs, half logical cores up to 8.
-    if cpus <= 12 {
-        (cpus / 3).clamp(2, 4)
-    } else {
-        (cpus / 2).clamp(2, 8)
-    }
+    // Half of frame-capable logical CPUs up to 8 (e.g. 6 translators on 6P+4E
+    // to match 6 subrender recording workers 1:1).
+    (cpus / 2).clamp(2, 8)
 }
 
 fn start() {
     let n = threads();
     for i in 0..n {
         let worker = move || {
-            crate::host::frame_thread();
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             loop {
@@ -841,14 +834,23 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 continue;
             }
             // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
+            // threads; spin briefly before sleeping so nearly-finished lists
+            // do not pay OS wait/wake latency.
             let target = &pending[0];
-            let inner = held(&target.inner);
+            for _ in 0..64 {
+                if target.done() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
             if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
+                let inner = held(&target.inner);
+                if !target.done() {
+                    target.waiters.fetch_add(1, AcqRel);
+                    let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
+                    target.waiters.fetch_sub(1, Release);
+                    drop(res);
+                }
             }
         }
     }

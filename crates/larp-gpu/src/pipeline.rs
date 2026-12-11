@@ -1030,7 +1030,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
-mod make;
+pub(crate) mod make;
 mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations

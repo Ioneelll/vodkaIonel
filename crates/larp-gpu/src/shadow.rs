@@ -331,9 +331,10 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 /// Cap on mapped loose windows for tight-budget GPUs (<10 GiB VRAM, e.g. 8 GB
-/// laptops) so loose windows do not crowd out streamed textures or cause WDDM
-/// paging.
-const WINDOW_MAPPED_TIGHT: u64 = 512 << 20;
+/// laptops) so loose windows do not crowd out streamed textures while still
+/// keeping active loose windows mapped (`demote_mapped_window` demotes any
+/// that receive GPU writes).
+const WINDOW_MAPPED_TIGHT: u64 = 1536 << 20;
 
 /// Effective mapped-window budget (`LARP_WINDOW_MAPPED_MB` overrides in MiB;
 /// `0` disables GPU-upload-heap mapped windows).
@@ -440,7 +441,7 @@ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
+        *spilled = !room && size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
         return None;
     }
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
@@ -2072,10 +2073,10 @@ impl Shadow {
     }
 
     /// Whether write-watch (`GetWriteWatch`) askings should be skipped for
-    /// this copy (either non-write-watched memory or already-known guarded
-    /// view memory).
+    /// this copy (only non-write-watched memory; mixed guarded+watched shadows
+    /// still need batched askings).
     pub(crate) fn skip_write_watch(&self) -> bool {
-        matches!(self.watched.load(Ordering::Relaxed), NOT_WATCHED | WATCHED_GUARDED)
+        self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
     /// The copy's own number (see the field).
@@ -5409,6 +5410,13 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (start, len) = window_of(address, end, WINDOW);
+    let (clipped_start, clipped_end) = crate::regions::clip_outside_taken(
+        address as usize,
+        end as usize,
+        start as usize,
+        (start + len) as usize,
+    );
+    let (start, len) = (clipped_start as u64, (clipped_end - clipped_start) as u64);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,

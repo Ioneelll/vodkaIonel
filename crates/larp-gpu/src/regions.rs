@@ -862,6 +862,50 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
 }
 
+/// Shrinks a loose window `[win_start, win_end)` around `[ask_start, ask_end)`
+/// when the window's alignment expansion straddles neighboring taken `wcheap`
+/// buffers that the actual ask does not touch. Keeps 4 KiB page alignment
+/// where possible without intruding into `[ask_start, ask_end)`.
+pub(crate) fn clip_outside_taken(
+    ask_start: usize,
+    ask_end: usize,
+    win_start: usize,
+    win_end: usize,
+) -> (usize, usize) {
+    if win_end <= win_start || ask_end <= ask_start || !OWNED.touches_taken(win_start, win_end - win_start) {
+        return (win_start, win_end);
+    }
+    if OWNED.touches_taken(ask_start, ask_end - ask_start) {
+        return (win_start, win_end);
+    }
+    let table = OWNED.read();
+    let mut lo = win_start;
+    let mut hi = win_end;
+    for r in meeting(&table.map, win_start, win_end).filter(|r| r.2 == Owner::Taken) {
+        if r.1 <= ask_start {
+            lo = lo.max(r.1);
+        } else if r.0 >= ask_end {
+            hi = hi.min(r.0);
+        } else {
+            return (win_start, win_end);
+        }
+    }
+    drop(table);
+    let aligned_lo = lo.next_multiple_of(4096);
+    if aligned_lo <= ask_start {
+        lo = aligned_lo;
+    }
+    let aligned_hi = hi & !4095;
+    if aligned_hi >= ask_end {
+        hi = aligned_hi;
+    }
+    if lo <= ask_start && ask_end <= hi && lo < hi {
+        (lo, hi)
+    } else {
+        (win_start, win_end)
+    }
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
@@ -2305,5 +2349,48 @@ mod tests {
                 old_dt.as_secs_f64() / new_dt.as_secs_f64(),
             );
         }
+    }
+
+    #[test]
+    fn clip_outside_taken_shrinks_loose_window_around_taken_neighbors() {
+        // Exercise OwnedIndex directly on synthetic disjoint taken buffers.
+        let win_start = 0x1_0000_0000usize;
+        let win_end = 0x1_0040_0000usize;
+        let left_taken = (0x1_0000_0000usize, 0x1_0005_0000usize);
+        let right_taken = (0x1_0028_0000usize, 0x1_0030_0000usize);
+        let ask = (0x1_0010_0000usize, 0x1_0011_0000usize);
+
+        let mut table = OwnedTable::new();
+        assert!(table.insert_taken(left_taken.0, left_taken.1));
+        assert!(table.insert_taken(right_taken.0, right_taken.1));
+
+        let mut lo = win_start;
+        let mut hi = win_end;
+        for r in meeting(&table.map, win_start, win_end).filter(|r| r.2 == Owner::Taken) {
+            if r.1 <= ask.0 {
+                lo = lo.max(r.1);
+            } else if r.0 >= ask.1 {
+                hi = hi.min(r.0);
+            }
+        }
+        assert_eq!((lo, hi), (left_taken.1, right_taken.0));
+
+        // Now test the crate function directly using module-global state if empty,
+        // or via a disjoint address band outside existing tests.
+        let base = 0x7_0000_0000usize;
+        assert!(take(base, 0x4_0000));
+        assert!(take(base + 0x20_0000, 0x8_0000));
+        // Ask sits cleanly between the two taken buffers while the 4 MiB window straddles both.
+        assert_eq!(
+            clip_outside_taken(base + 0x10_0000, base + 0x11_0000, base, base + 0x40_0000),
+            (base + 0x4_0000, base + 0x20_0000)
+        );
+        // When the ask itself touches a taken buffer, preserve original bounds so diagnostics trigger.
+        assert_eq!(
+            clip_outside_taken(base + 0x2_0000, base + 0x11_0000, base, base + 0x40_0000),
+            (base, base + 0x40_0000)
+        );
+        untake(base);
+        untake(base + 0x20_0000);
     }
 }

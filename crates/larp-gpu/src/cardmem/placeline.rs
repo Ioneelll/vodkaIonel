@@ -87,6 +87,11 @@ pub(crate) fn mover() {
         return;
     }
 
+    let mut room = super::placement_room().min(PER_FRAME);
+    if room < (1 << 20) {
+        return;
+    }
+
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();
@@ -105,7 +110,6 @@ pub(crate) fn mover() {
         return;
     }
 
-    let mut room = super::placement_room().min(PER_FRAME);
     let mut moved = 0;
     for copy in candidates {
         if room == 0 {

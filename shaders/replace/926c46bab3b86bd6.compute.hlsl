@@ -100,7 +100,9 @@
 // - The order of the wave sums: the console adds by DPP rows, here each host wave adds its 32 lanes and
 //   then the two are added (the translation's order).
 
-#define P
+#define P precise
+float finite_nonneg(float x) { return ((asuint(x) & 0x7f800000u) != 0x7f800000u && x > 0.0f) ? x : 0.0f; }
+float finite_unit(float x) { return ((asuint(x) & 0x7f800000u) != 0x7f800000u) ? saturate(x) : 0.0f; }
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -2268,8 +2270,13 @@ void run_copy(bool inc, uint lx, uint ly)
         P float ty = mad(asfloat(0x3a800000u), dd, T.y);
         P float tz = mad(asfloat(0x3a800000u), dd, T.z);
         bool none = 0.0f == m3;
-        o180[uint2(K.px, K.py)] = float4(ix, iy, iz, 0.0f);      // 0x4b64
-        o160[uint2(K.px, K.py)] = float4(none ? 0.0f : tx, none ? 0.0f : ty, none ? 0.0f : tz, 1.0f);   // 0x4b6c
+        o180[uint2(K.px, K.py)] = float4(finite_nonneg(ix), finite_nonneg(iy), finite_nonneg(iz), 0.0f);      // 0x4b64
+        o160[uint2(K.px, K.py)] = float4(
+            none ? 0.0f : finite_unit(tx),
+            none ? 0.0f : finite_unit(ty),
+            none ? 0.0f : finite_unit(tz),
+            1.0f
+        );   // 0x4b6c
     }
 }
 

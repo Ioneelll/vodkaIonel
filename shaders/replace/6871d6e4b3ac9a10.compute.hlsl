@@ -113,7 +113,9 @@
 // - The LDS words where thread (0, 0) is not a lane of a copy: by_hash's values (above), not what the unpatched
 //   console code reads.
 
-#define P
+#define P precise
+float finite_nonneg(float x) { return ((asuint(x) & 0x7f800000u) != 0x7f800000u && x > 0.0f) ? x : 0.0f; }
+float finite_unit(float x) { return ((asuint(x) & 0x7f800000u) != 0x7f800000u) ? saturate(x) : 0.0f; }
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -2598,10 +2600,25 @@ void run_copy(bool inc, uint lx, uint ly)
         RWTexture2D<float4> o1c0 = ResourceDescriptorHeap[sB_1c0];
         RWTexture2D<float4> o220 = ResourceDescriptorHeap[sB_220];
         bool none = 0.0f == fmax_c(K.o19, K.o20);                 // 0x57f4, 0x5808
-        o260[uint2(K.px, K.py)] = float4(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z), 0.0f);   // 0x585c
-        o240[uint2(K.px, K.py)] = float4(none ? 0.0f : T.x, none ? 0.0f : T.y, none ? 0.0f : T.z, 1.0f);   // 0x5864
-        o1c0[uint2(K.px, K.py)] = float4(D, 0.0f, 0.0f, 0.0f);    // 0x586c
-        o220[uint2(K.px, K.py)] = float4(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z), 0.0f);   // 0x5874
+        o260[uint2(K.px, K.py)] = float4(
+            finite_nonneg(lmul(a120_4, S.x)),
+            finite_nonneg(lmul(a120_4, S.y)),
+            finite_nonneg(lmul(a120_4, S.z)),
+            0.0f
+        );   // 0x585c
+        o240[uint2(K.px, K.py)] = float4(
+            none ? 0.0f : finite_unit(T.x),
+            none ? 0.0f : finite_unit(T.y),
+            none ? 0.0f : finite_unit(T.z),
+            1.0f
+        );   // 0x5864
+        o1c0[uint2(K.px, K.py)] = float4(finite_nonneg(D), 0.0f, 0.0f, 0.0f);    // 0x586c
+        o220[uint2(K.px, K.py)] = float4(
+            finite_nonneg(lmul(a120_4, F.x)),
+            finite_nonneg(lmul(a120_4, F.y)),
+            finite_nonneg(lmul(a120_4, F.z)),
+            0.0f
+        );   // 0x5874
     }
 }
 
