@@ -43,8 +43,8 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -112,6 +112,9 @@ pub(crate) struct Shadow {
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
     mapped: bool,
+    /// Whether this mapped loose window has already been demoted out of
+    /// write-combined VRAM after a GPU write was declared on it.
+    demoted: AtomicBool,
     /// The memory is the GPU's
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
@@ -175,6 +178,9 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// Lock-free hint mirroring `!dirty.is_empty()` so `card_dirty()` skips
+    /// clean shadows without locking `dirty` or `sent`.
+    has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
@@ -241,6 +247,9 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Global hint set whenever any card-backed shadow records dirty ranges,
+/// allowing `card_dirty()` to return in O(1) on clean submissions.
+static CARD_DIRTY_ANY: AtomicBool = AtomicBool::new(false);
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -321,6 +330,43 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// Cap on mapped loose windows for tight-budget GPUs (<10 GiB VRAM, e.g. 8 GB
+/// laptops) so loose windows do not crowd out streamed textures or cause WDDM
+/// paging.
+const WINDOW_MAPPED_TIGHT: u64 = 512 << 20;
+
+/// Effective mapped-window budget (`LARP_WINDOW_MAPPED_MB` overrides in MiB;
+/// `0` disables GPU-upload-heap mapped windows).
+fn window_mapped_most() -> u64 {
+    static ENV: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(bytes) = *ENV.get_or_init(|| {
+        std::env::var("LARP_WINDOW_MAPPED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.saturating_mul(1 << 20))
+    }) {
+        return bytes;
+    }
+    if crate::cardmem::tight_budget() {
+        WINDOW_MAPPED_TIGHT
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
+
+/// Loose window keys `(start, len)` that have received GPU writes and must stay
+/// in cached system RAM instead of write-combined GPU upload heaps (where CPU
+/// snapshots/compares read over PCIe at tens of ms per frame).
+static UNMAPPED_WINDOWS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+static ANY_UNMAPPED_WINDOW: AtomicBool = AtomicBool::new(false);
+
+fn window_unmapped(start: u64, len: u64) -> bool {
+    ANY_UNMAPPED_WINDOW.load(Ordering::Acquire)
+        && UNMAPPED_WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(start, len))
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -380,11 +426,16 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+/// window, if it is to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = window_mapped_most();
+    if most == 0 {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -413,6 +464,9 @@ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !CARD_DIRTY_ANY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -420,18 +474,20 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.retain(|s| s.2 > fetched);
-                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
-                ranges
-            })
-            .unwrap_or_default();
+        let Some(c) = shadow.card.as_ref() else {
+            return true;
+        };
+        if !c.has_dirty.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        let ranges = {
+            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let ranges = std::mem::take(&mut *dirty);
+            let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+            sent.retain(|s| s.2 > fetched);
+            sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+            ranges
+        };
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
         }
@@ -2015,10 +2071,11 @@ impl Shadow {
         (self.start + width).saturating_sub(address)
     }
 
-    /// Whether the memory behind the copy turned out not to be write-watched:
-    /// every refresh then copies its whole range.
-    pub(crate) fn unwatched(&self) -> bool {
-        self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+    /// Whether write-watch (`GetWriteWatch`) askings should be skipped for
+    /// this copy (either non-write-watched memory or already-known guarded
+    /// view memory).
+    pub(crate) fn skip_write_watch(&self) -> bool {
+        matches!(self.watched.load(Ordering::Relaxed), NOT_WATCHED | WATCHED_GUARDED)
     }
 
     /// The copy's own number (see the field).
@@ -2206,6 +2263,7 @@ impl Shadow {
             seen: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
+            demoted: AtomicBool::new(false),
             owned: false,
             taken: false,
             pieces: false,
@@ -2509,7 +2567,44 @@ impl Shadow {
             crate::regions::unbacked(address as usize, len as usize);
             return;
         }
+        if self.window && self.mapped {
+            self.demote_mapped_window();
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Replaces a write-combined GPU-upload-heap loose window in [`LOOSE`] with
+    /// a cached system-RAM copy the first time a GPU write is declared on it so
+    /// subsequent snapshots/compares never read uncached BAR VRAM over PCIe.
+    fn demote_mapped_window(&self) {
+        if !self.window || !self.mapped || self.demoted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (start, len) = (self.start, self.len);
+        UNMAPPED_WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((start, len));
+        ANY_UNMAPPED_WINDOW.store(true, Ordering::Release);
+        let Some(replacement) = window_mirror(start, len, false, false) else {
+            return;
+        };
+        let replacement = Arc::new(replacement);
+        let old = {
+            let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = map.get_mut(&(start, len)).filter(|s| s.id == self.id) else {
+                return;
+            };
+            let old = std::mem::replace(entry, replacement);
+            crate::descriptor::stage::changed(start, start + len);
+            old
+        };
+        tracing::debug!(
+            start = format_args!("{start:#x}"),
+            len,
+            "host copy: demoted GPU-written mapped window to cached system RAM"
+        );
+        crate::host::retire(old);
     }
 
     /// At submission: a card copy of a flight writes `[address, address +
@@ -2555,6 +2650,9 @@ impl Shadow {
         }
         if self.mapped {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
+            if self.window {
+                self.demote_mapped_window();
+            }
         }
         let range = (address, address + len);
         let mut pending = locked(&self.pending, 2);
@@ -3545,6 +3643,9 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        drop(dirty);
+        card.has_dirty.store(true, Ordering::Release);
+        CARD_DIRTY_ANY.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -5194,6 +5295,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
                 size,
             };
@@ -5360,7 +5462,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             std::panic::Location::caller(),
         );
     }
-    let shadow = Arc::new(window_mirror(start, len, false)?);
+    let allow_mapped = !window_unmapped(start, len);
+    let shadow = Arc::new(window_mirror(start, len, false, allow_mapped)?);
     #[cfg(feature = "diagnostics")]
     if crate::bufobj::counts_miss(address as usize) {
         padded::window_made();
@@ -5373,10 +5476,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
-    // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+fn window_mirror(start: u64, len: u64, card_only: bool, allow_mapped: bool) -> Option<Shadow> {
+    // Mapped in the card's memory, with room (`window_mapped_most`).
     let mut spilled = false;
-    let mapped = window_mapped_for(len, &mut spilled);
+    let mapped = if allow_mapped { window_mapped_for(len, &mut spilled) } else { None };
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -5405,10 +5508,11 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        let most = window_mapped_most();
+        if most == 0 || window_unmapped(start, len) || MAPPED[0].load(Ordering::Relaxed) + bytes > most {
             return false;
         }
-        window_mirror(start, len, true)
+        window_mirror(start, len, true, true)
     } else {
         if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
             return false;

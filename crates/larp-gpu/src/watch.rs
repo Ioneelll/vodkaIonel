@@ -613,12 +613,26 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     merge_page_intervals(&mut covered);
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
-        // to individual pieces. Ask about those once for the submission.
+        // to individual pieces. Ask about those once for the submission,
+        // deduplicating against `covered` and previously-asked sorted pieces,
+        // and merging once at the end (avoiding O(K^2 log K) re-sorts).
+        let mut extra: Vec<(usize, usize)> = Vec::new();
         for (first, last) in pieces {
-            if !ahead_contains(&covered, first, last) && ask_kernel(first, last) {
-                covered.push((first, last));
-                merge_page_intervals(&mut covered);
+            if ahead_contains(&covered, first, last)
+                || extra.last().is_some_and(|&(a, b)| a <= first && last <= b)
+            {
+                continue;
             }
+            if ask_kernel(first, last) {
+                match extra.last_mut() {
+                    Some(prev) if first <= prev.1 => prev.1 = prev.1.max(last),
+                    _ => extra.push((first, last)),
+                }
+            }
+        }
+        if !extra.is_empty() {
+            covered.extend(extra);
+            merge_page_intervals(&mut covered);
         }
     }
     covered

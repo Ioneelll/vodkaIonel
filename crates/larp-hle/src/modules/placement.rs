@@ -261,11 +261,22 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    larp_gpu::set_frame_cores(frame_cores());
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
+        if background_mask().is_some() {
+            larp_gpu::on_background_thread(place_background_thread);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+}
+
+/// `(better_cores_mask, process_allowed_mask)` when [`Mode::Fast`] splits a
+/// hybrid CPU into performance and efficiency cores.
+fn masks() -> Option<(usize, usize)> {
+    static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *MASKS.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -273,11 +284,28 @@ pub fn start() {
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    masks().map(|(wanted, _)| wanted)
 }
 
-fn chosen() -> Option<usize> {
+/// Complementary efficiency-core mask (`allowed & !wanted`) on hybrid CPUs,
+/// used to keep background compilation/I/O threads off P-cores during gameplay.
+fn background_mask() -> Option<usize> {
+    masks().and_then(|(wanted, allowed)| {
+        let rest = allowed & !wanted;
+        (rest != 0).then_some(rest)
+    })
+}
+
+/// Effective logical processor count available to title and frame threads
+/// (P-core thread count on hybrid CPUs, else total logical processors).
+pub fn frame_cores() -> usize {
+    bound_to().map_or_else(
+        || std::thread::available_parallelism().map_or(8, |n| n.get()),
+        |mask| mask.count_ones() as usize,
+    )
+}
+
+fn chosen() -> Option<(usize, usize)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -298,14 +326,15 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    let rest = (allowed as u64) & !wanted;
     tracing::info!(
         bound = listed(wanted),
+        background = listed(rest),
         free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+        "thread placement: title and frame threads are bound to performance cores; background compile/storage \
+         workers are pinned to efficiency cores during gameplay"
     );
-    Some(wanted as usize)
+    Some((wanted as usize, allowed))
 }
 
 /// Whose a bound thread is.
@@ -401,6 +430,27 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Places a background worker thread onto efficiency cores (`to_background == true`)
+/// or restores it to all process processors (`to_background == false`).
+fn place_background_thread(to_background: bool) {
+    let Some((wanted, allowed)) = masks() else { return };
+    let mask = if to_background {
+        let rest = allowed & !wanted;
+        if rest == 0 { return; }
+        rest
+    } else {
+        allowed
+    };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(current_thread(), mask);
+}
+
+/// Pins the calling background worker thread (e.g. DirectStorage decompression)
+/// to efficiency cores on hybrid CPUs so it does not contend with P-core frame threads.
+pub fn background_thread() {
+    place_background_thread(true);
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -610,12 +660,12 @@ fn title_priority_max() -> Option<i32> {
                 return Some(v.clamp(-2, 15));
             }
         }
-        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let logical = frame_cores();
         if logical <= 12 {
             tracing::info!(
                 max_priority = 1,
                 logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T frame-core CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
             );
             Some(1)
         } else {

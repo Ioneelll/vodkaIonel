@@ -1562,12 +1562,51 @@ pub fn on_frame_thread(start: fn()) {
 
 /// Called first by each of the layer's frame threads: the relay, its
 /// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
-/// it.
+/// workers, the texture thread, the frame pacer, and deferred list
+/// translators.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// Callback from `larp-hle`'s placement to move a background worker thread
+/// onto efficiency cores (`true`) or back onto all process processors (`false`).
+static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets the callback used to place background/compile worker threads.
+pub fn on_background_thread(place: fn(bool)) {
+    let _ = ON_BACKGROUND_THREAD.set(place);
+}
+
+/// Places the calling background worker thread on efficiency cores when
+/// `to_background` is true (or all process processors when false), if the
+/// host is a hybrid CPU with dedicated efficiency cores.
+pub(crate) fn background_thread(to_background: bool) {
+    if let Some(place) = ON_BACKGROUND_THREAD.get() {
+        place(to_background);
+    }
+}
+
+/// Effective logical processor count available to frame/title threads (e.g.
+/// 12 on a 6P+4E hybrid CPU where title/frame threads are bound to P-cores).
+/// Falls back to `available_parallelism()` if unset.
+static FRAME_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records the number of logical processors that frame/title threads run on.
+pub fn set_frame_cores(logical: usize) {
+    if logical > 0 {
+        FRAME_CORES.store(logical, Ordering::Release);
+    }
+}
+
+/// Number of logical processors available to frame/title threads.
+pub(crate) fn frame_cores() -> usize {
+    let n = FRAME_CORES.load(Ordering::Acquire);
+    if n > 0 {
+        n
+    } else {
+        std::thread::available_parallelism().map_or(8, |p| p.get())
     }
 }
 
@@ -5680,8 +5719,8 @@ fn blocked_by(
 fn stale_under_flights(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    // up to date at most). Use a FastMap instead of O(N) Vec scan.
+    let mut spans: FastMap<usize, (Arc<crate::shadow::Shadow>, usize, usize)> = FastMap::default();
     for list in runs {
         for step in &list.deferred().copies {
             // A range brought up to date exactly by the engine's size
@@ -5695,19 +5734,29 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             if let Some((shadow, address, len)) = refreshed
                 && shadow.writes_pending()
             {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+                let key = Arc::as_ptr(shadow) as usize;
+                let end = *address + *len;
+                match spans.get_mut(&key) {
+                    Some(s) => {
+                        s.1 = s.1.min(*address);
+                        s.2 = s.2.max(end);
+                    }
+                    None => {
+                        spans.insert(key, (shadow.clone(), *address, end));
+                    }
                 }
             }
         }
+    }
+    if spans.is_empty() {
+        return false;
     }
     // The title's bytes are put in beside the flights' writes; a settle is
     // still due where that could not be done. At most this many changed
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    spans.values().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -5877,7 +5926,7 @@ fn boost_mmcss_games() -> MmcssGuard {
     let use_mmcss = *USE_MMCSS.get_or_init(|| match std::env::var("LARP_MMCSS_RELAY").ok().as_deref().map(str::trim) {
         Some("1" | "on" | "true" | "ON" | "TRUE") => true,
         Some("0" | "off" | "false" | "OFF" | "FALSE") => false,
-        _ => std::thread::available_parallelism().map_or(8, |n| n.get()) > 12,
+        _ => frame_cores() > 12,
     });
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -10099,7 +10148,7 @@ impl Host {
             let mut spans = SUBMIT_SPANS.take();
             spans.reuse();
             let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, a, b| {
-                if !shadow.unwatched() {
+                if !shadow.skip_write_watch() {
                     let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((a, b));
                     *span = (span.0.min(a), span.1.max(b));
                 }
@@ -13110,7 +13159,7 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
-                .filter(|r| r.from <= r.to && !r.shadow.unwatched())
+                .filter(|r| r.from <= r.to && !r.shadow.skip_write_watch())
                 .map(|r| (r.from, r.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);

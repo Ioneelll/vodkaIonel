@@ -96,17 +96,25 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
-    /// Whether this pipeline draws depth-tested color world geometry that is
-    /// safe to compile asynchronously on background workers while skipping
-    /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
-    /// static shadow-cache cascades and shadow maps) stay synchronous so the
-    /// shadow cache never commits with dropped casters for the first 15–30 s
-    /// of play; fullscreen lighting, post-processing, and UI also stay
-    /// synchronous.
+    /// Whether this pipeline draws depth-tested geometry (including depth-only
+    /// shadow passes when `LARP_SYNC_DEPTH_ONLY` is not set) that is safe to
+    /// compile asynchronously on background workers while skipping draws for
+    /// 1–2 frames instead of stalling the draw thread for 50–373 ms. Fullscreen
+    /// lighting, post-processing, and UI (no depth test) stay synchronous.
     pub(crate) fn is_depth_tested_geometry(&self) -> bool {
-        self.depth.DepthEnable.as_bool()
-            && self.depth_format != DXGI_FORMAT_UNKNOWN
-            && self.targets.NumRenderTargets > 0
+        static SYNC_DEPTH_ONLY: OnceLock<bool> = OnceLock::new();
+        let depth_tested = self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN;
+        if !depth_tested {
+            return false;
+        }
+        if self.targets.NumRenderTargets > 0 {
+            return true;
+        }
+        !*SYNC_DEPTH_ONLY.get_or_init(|| {
+            std::env::var("LARP_SYNC_DEPTH_ONLY")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        })
     }
 }
 

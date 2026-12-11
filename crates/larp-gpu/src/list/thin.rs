@@ -675,19 +675,23 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    let cpus = crate::host::frame_cores();
+    // On <=12T (e.g. 6P+4E where title/frame threads share 6 P-cores / 12T),
+    // keep translator threads at 4 (with 6 recording threads = 10 total) so
+    // they fit cleanly inside P-cores without thrashing the submit/relay
+    // thread. On >12T P-core CPUs, half logical cores up to 8.
+    if cpus <= 12 {
+        (cpus / 3).clamp(2, 4)
+    } else {
+        (cpus / 2).clamp(2, 8)
+    }
 }
 
 fn start() {
     let n = threads();
     for i in 0..n {
         let worker = move || {
+            crate::host::frame_thread();
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             loop {

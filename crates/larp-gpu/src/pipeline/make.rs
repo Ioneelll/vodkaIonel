@@ -1007,14 +1007,21 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
-/// `LARP_LAZY_PIPELINES=1`: skip eager preloading of all ~93k listed/created
-/// pipelines and compile only the pipelines actually drawn or dispatched
-/// (used by automated benchmarks to iterate on compiler changes in ~1 min).
+/// `LARP_LAZY_PIPELINES`: skip eager preloading of all ~93k–102k listed/created
+/// pipelines at startup (removing the ~90s menu hold and saving ~1–2 GB RAM on
+/// 16 GB systems) and compile only the pipelines actually drawn or dispatched.
+/// Enabled by default; set `LARP_LAZY_PIPELINES=0` (or `off`/`false`) to
+/// restore eager startup precompilation.
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_LAZY_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        let on = !std::env::var("LARP_LAZY_PIPELINES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if on {
+            tracing::info!("pipelines: lazy on-demand compilation active (LARP_LAZY_PIPELINES=0 restores eager startup preload)");
+        }
+        on
     })
 }
 
@@ -1724,6 +1731,10 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
         return;
     }
     *current_bulk = Some(bulk);
+    // Keep background shader compilation & blob writing off P-cores during
+    // gameplay on hybrid CPUs (E-cores 12-15 on 6P+4E), while allowing all
+    // cores during bulk startup builds if lazy pipelines are disabled.
+    crate::host::background_thread(!bulk);
     // SAFETY: a plain call on our own thread.
     unsafe {
         use windows::Win32::System::Threading::{

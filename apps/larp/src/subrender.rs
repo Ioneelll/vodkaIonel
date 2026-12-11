@@ -741,10 +741,16 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` (capped at 6 on <=12T
+/// frame-core CPUs such as 6P+4E laptops to avoid P-core oversubscription).
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let default = if larp_hle::modules::placement::frame_cores() <= 12 {
+            most.min(6)
+        } else {
+            most
+        };
+        return (default > BUILT).then_some(default);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n <= BUILT => {

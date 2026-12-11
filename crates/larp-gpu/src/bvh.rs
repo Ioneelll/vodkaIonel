@@ -68,15 +68,32 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
-            let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-            let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-        }
-    } else {
+    let len = (blocks.min(4096) * 16) as usize;
+    if len == 0 {
         furthest = 0x1FFFF;
+    } else {
+        thread_local! {
+            static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        RECORDS.with(|cell| {
+            let mut records = cell.borrow_mut();
+            if records.len() < len {
+                records.resize(len, 0);
+            }
+            let buf = &mut records[..len];
+            let src = (ib + 12) as *const u8;
+            let ok = crate::safecopy::copy_known(src, buf.as_mut_ptr(), len)
+                || crate::host::read_into(src, buf);
+            if ok {
+                for r in buf.chunks_exact(16) {
+                    let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                    let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+                    furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+                }
+            } else {
+                furthest = 0x1FFFF;
+            }
+        });
     }
     indices + 2 * furthest + 256 + 4
 }
